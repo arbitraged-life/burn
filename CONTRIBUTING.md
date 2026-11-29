@@ -17,7 +17,8 @@ You don’t need maintainer approval before opening a PR, but every PR must link
 - Keep the PR focused on one change. Follow existing code and test conventions, and leave unrelated cleanup and dependency updates out.
 - Explain the behavior before and after your change and what you verified. Report failures, skipped checks, and known limits. Include before-and-after screenshots for visible UI changes.
 - Add a regression test for a bug fix and tests for new behavior. For usage readers, use a small synthetic or redacted fixture and identify the harness and version. For model pricing, link the provider’s published rates and test any tier boundaries.
-- Update the relevant docs when behavior changes. User-visible changes can be noted under `Unreleased` in [CHANGELOG.md](CHANGELOG.md). Leave release versions, dated release entries, and tags to the repository owner.
+- Update the relevant docs when behavior changes.
+- Leave [CHANGELOG.md](CHANGELOG.md) out of your PR. The repository owner reviews every commit since the last release and updates the changelog when cutting the next one. Leave release versions and tags to the owner too.
 
 ## Use AI, then review the work yourself
 
