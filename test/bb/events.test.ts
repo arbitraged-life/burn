@@ -171,4 +171,19 @@ describe("createEventReader", () => {
     expect(await reader.reportOf(T, "codex")).toBeNull();
     expect(s.lists().at(-1)?.afterSeq).toBeUndefined();
   });
+
+  it("coalesces overlapping concurrent reportOf calls for the same thread into one events.list", async () => {
+    const s = setup();
+    s.rows.push(requestEvent(T, "go", "gpt-5.5"), usageEvent(T, CODEX_1));
+    const reader = s.reader();
+    const release = s.hold();
+    const first = reader.reportOf(T, "codex");
+    const second = reader.reportOf(T, "codex");
+    await vi.waitFor(() => expect(s.lists()).toHaveLength(1));
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    expect(a?.report.cost.total).toBeCloseTo(0.053, 9);
+    expect(b?.report.cost.total).toBeCloseTo(0.053, 9);
+    expect(s.lists()).toHaveLength(1);
+  });
 });

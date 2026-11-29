@@ -27,7 +27,9 @@ const HOST_WAIT_CONCURRENCY = 4;
 const HOST_WAIT_PENDING_MAX = 2 * HOST_WAIT_CONCURRENCY;
 const REPORT_TTL_MS = 60_000;
 /** How many threads are looked up at once: enough to use a fast bb, few enough not to swamp it. */
-const FACTS_CONCURRENCY = 32;
+const FACTS_CONCURRENCY = 8;
+/** How many event-backed threads are read at once, so a page over hundreds of threads does not flood bb. */
+const EVENTS_CONCURRENCY = 8;
 /** How long an unreachable host is left alone after its first failure; each failure in a row doubles it, up to HOST_RETRY_MAX_MS. */
 const HOST_RETRY_MS = 60_000;
 const HOST_RETRY_MAX_MS = 30 * 60_000;
@@ -768,11 +770,12 @@ export function createReportSource(
       const factsInTime = await settlesBy(factsRun, until);
       // Nothing below awaits until every read is registered, so two callers never ask a host for the same thread.
       const wanted = new Map<string, { hostId: string; harness: "pi" | "omp" | "opencode" | "claude"; threadIds: string[] }>();
+      const eventTargets: Array<{ threadId: string; providerId: string }> = [];
       for (const { threadId, hostId, providerId } of looked) {
         if (fresh(threadId)) continue;
         const reader = providerId === null ? null : harnessOf(providerId).reader;
         if (providerId !== null && reader === "events") {
-          own.push(events.reportOf(threadId, providerId).then((got) => void fromEvents.set(threadId, got && { ...got, source: "events" })));
+          eventTargets.push({ threadId, providerId });
           continue;
         }
         const under = reading.get(threadId);
@@ -790,6 +793,14 @@ export function createReportSource(
       // Snapshot before any await below: only the threads already in `wanted` are accounted for here,
       // so the rest are exactly the ones a late fact lookup still has to signal.
       const ready = new Set(looked.map((l) => l.threadId));
+      if (eventTargets.length > 0) {
+        own.push(
+          eachLimit(eventTargets, EVENTS_CONCURRENCY, async ({ threadId, providerId }) => {
+            const got = await events.reportOf(threadId, providerId);
+            fromEvents.set(threadId, got && { ...got, source: "events" });
+          }),
+        );
+      }
       for (const { hostId, harness, threadIds: asked } of wanted.values()) {
         const run = ask(hostId, harness, asked, answers);
         for (const threadId of asked) reading.set(threadId, { run, until });

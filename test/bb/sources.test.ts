@@ -31,7 +31,7 @@ type Thread = { host: string | null; provider?: string; status?: "active" | "idl
 /** A source over fake threads; each host answers with `costs[threadId]`, or throws when listed in `offline`. */
 function setup(
   threads: Record<string, Thread>,
-  opts: { offline?: string[]; disconnected?: string[]; listFails?: boolean; directory?: boolean; coverageNote?: string; retryMs?: number; retryMax?: number; hostWaitStepsMs?: number[]; denied?: Set<string>; searched?: string[]; sessionFileOf?: (threadId: string) => Promise<string | null> } = {},
+  opts: { offline?: string[]; disconnected?: string[]; listFails?: boolean; directory?: boolean; coverageNote?: string; retryMs?: number; retryMax?: number; hostWaitStepsMs?: number[]; denied?: Set<string>; searched?: string[]; sessionFileOf?: (threadId: string) => Promise<string | null>; eventsHook?: () => Promise<void> } = {},
 ) {
   const costs: Record<string, number> = {};
   const rows: EventRow[] = [];
@@ -87,7 +87,7 @@ function setup(
         },
         events: {
           list: async (args: Parameters<ReturnType<typeof listEvents>>[0]) => {
-            if (!args.types?.includes("thread/identity")) return listEvents(() => rows)(args);
+            if (!args.types?.includes("thread/identity")) { if (opts.eventsHook) await opts.eventsHook(); return listEvents(() => rows)(args); }
             // One identity event per entry of `sessions`, paged as bb pages them.
             const identities = (threads[args.threadId]?.sessions ?? [`pi_${args.threadId}`]).map(
               (providerThreadId, n) => ({ type: "thread/identity", threadId: args.threadId, seq: n + 1, data: { providerThreadId } }) as unknown as EventRow,
@@ -1419,5 +1419,31 @@ it("preserves a saved Claude report when a later read has missing session identi
   const got = (await s.source.reportsOf([id(1)])).get(id(1));
   expect(got?.report.cost.total).toBe(4);
   expect(got?.report.coverageNote).toContain("last saved");
+  await s.harness.lifecycle.dispose();
+});
+
+it("bounds concurrent threads.events.list calls when reading many event-backed threads", async () => {
+  const count = 40;
+  const spec: Record<string, { host: string; provider: string }> = {};
+  const ids: string[] = [];
+  for (let i = 1; i <= count; i++) {
+    const tid = id(i);
+    ids.push(tid);
+    spec[tid] = { host: A, provider: "codex" };
+  }
+  let inFlight = 0;
+  let peak = 0;
+  const s = setup(spec, {
+    eventsHook: async () => {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight--;
+    },
+  });
+
+  await s.source.reportsOf(ids);
+  expect(peak).toBeGreaterThan(0);
+  expect(peak).toBeLessThanOrEqual(8);
   await s.harness.lifecycle.dispose();
 });
