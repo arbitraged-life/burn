@@ -3,7 +3,8 @@ import { z } from "zod";
 import type { PriceOverrides } from "../../src/prices.js";
 import type { UsageReport } from "../../src/report.js";
 import type { ThreadDirectory } from "./directory.js";
-import { createEventReader } from "./events.js";
+import { throttleByKey } from "./coalesce.js";
+import { createEventReader, EVENT_READ_QUIET_MS } from "./events.js";
 import { type Harness, harnessOf } from "./harnesses.js";
 import { HOST_BATCH, hostContract, hostSignals } from "./host/contract.js";
 import { createHostWatch } from "./hosts.js";
@@ -164,6 +165,8 @@ export function createReportSource(
     retryMs?: number;
     retryMax?: number;
     hostWaitStepsMs?: readonly number[];
+    /** How long a working thread's event notices are folded together; tests pass 0. */
+    quietMs?: number;
     /** The session log a pi thread's Burn pi extension last named, for the host to read first. */
     sessionFileOf?: (threadId: string) => Promise<string | null>;
   },
@@ -173,7 +176,7 @@ export function createReportSource(
   const retryMax = opts.retryMax ?? FACTS_RETRY_MAX;
   const hostWaitSteps = opts.hostWaitStepsMs ?? HOST_WAIT_STEPS_MS;
   const host = bb.hosts.experimental_client({ contract: hostContract, experimental_signals: hostSignals });
-  const events = createEventReader(bb, { onChange: opts.onChange, now, overrides: opts.overrides });
+  const events = createEventReader(bb, { onChange: opts.onChange, now, overrides: opts.overrides, ...(opts.quietMs !== undefined ? { quietMs: opts.quietMs } : {}) });
   const facts = new Map<string, Facts>();
   const statuses = new Map<string, string>();
   // When a thread event last set each thread's status, so a lookup answered from before it does not undo it.
@@ -749,11 +752,19 @@ export function createReportSource(
   });
   for (const name of ["thread.idle", "thread.failed"] as const) bb.events.on(name, ({ thread }) => heardStatus(thread));
   // BB records events at most once a second; refresh readers without a filesystem watch while they work.
+  // Each change makes every open window ask for the thread's figures again, so a working
+  // agent's once-a-second notices are folded into one change per quiet window.
+  const logProviders = new Map<string, string>();
+  const logChanged = throttleByKey(opts.quietMs ?? EVENT_READ_QUIET_MS, (threadId) => {
+    if (disposed) return;
+    invalidate(threadId);
+    if (logProviders.get(threadId) === "opencode2") events.invalidate(threadId);
+    opts.onChange([threadId]);
+  });
   bb.events.on("experimental_thread.events", ({ thread }) => {
     if (!["opencode-db", "claude-log", "omp-log", "antigravity-log"].includes(harnessOf(thread.providerId).reader)) return;
-    invalidate(thread.id);
-    if (thread.providerId === "opencode2") events.invalidate(thread.id);
-    opts.onChange([thread.id]);
+    remember(logProviders, thread.id, thread.providerId);
+    logChanged(thread.id);
   });
 
   return {
@@ -949,11 +960,15 @@ export function createReportSource(
       retryAttempts.delete(threadId);
       hostSteps.delete(threadId);
       hostQueue.delete(threadId);
-      for (const map of [facts, statuses, heardAt, reports, versions, saved, reading, looking, starts, owners, missing, ran, unwatchedThreads]) map.delete(threadId);
+      for (const map of [facts, statuses, heardAt, reports, versions, saved, reading, looking, starts, owners, missing, ran, unwatchedThreads, logProviders]) map.delete(threadId);
+      // A window still open would otherwise read and announce the deleted thread at its end.
+      logChanged.cancel(threadId);
       await events.forget(threadId);
     },
     dispose() {
       disposed = true;
+      logChanged.dispose();
+      events.dispose();
       hosts.dispose();
       hostQueue.clear();
       for (const timers of [retryTimers, hostTimers]) {

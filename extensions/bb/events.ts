@@ -2,12 +2,15 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { PriceOverrides } from "../../src/prices.js";
 import { buildReport, type UsageReport } from "../../src/report.js";
 import { harnessOf, harnessWithPrices } from "./harnesses.js";
+import { throttleByKey } from "./coalesce.js";
 import { addRows, type EventRow, type Ledger, type LedgerRecord, type LedgerState, ledgerEntries, USAGE_EVENTS } from "./ledger.js";
 
 /** bb's largest page of thread events. */
 const PAGE = 100;
 const REPORT_TTL_MS = 60_000;
 const CACHE_MAX = 5000;
+/** A working thread's events are read at most this often; the read at the window's end picks up the rest. */
+export const EVENT_READ_QUIET_MS = 3_000;
 
 // Append-only: bb.storage.migrate rejects an edited or reordered statement.
 const MIGRATIONS = [
@@ -23,6 +26,7 @@ export interface EventReader {
   /** Rebuild every held report, as after a price change. */
   invalidateAll(): void;
   forget(threadId: string): Promise<void>;
+  dispose(): void;
 }
 
 interface Held {
@@ -57,7 +61,7 @@ function reportFrom(ledger: Ledger, providerId: string, overrides: PriceOverride
  */
 export function createEventReader(
   bb: BbPluginApi,
-  opts: { onChange(threadIds: string[]): void; now?: () => number; overrides?: () => PriceOverrides },
+  opts: { onChange(threadIds: string[]): void; now?: () => number; overrides?: () => PriceOverrides; quietMs?: number },
 ): EventReader {
   const now = opts.now ?? Date.now;
   const held = new Map<string, Held>();
@@ -169,14 +173,27 @@ export function createEventReader(
     return run;
   }
 
-  bb.events.on("experimental_thread.events", async ({ thread }) => {
+  // Each read lists the thread's events on the bb server's one thread, so a working agent's
+  // once-a-second notices are folded into one read per quiet window.
+  const providers = new Map<string, string>();
+  let disposed = false;
+  const readSoon = throttleByKey(opts.quietMs ?? EVENT_READ_QUIET_MS, (threadId) => {
+    const providerId = providers.get(threadId);
+    if (disposed || providerId === undefined) return;
+    return read(threadId, providerId, opts.overrides?.() ?? {}).then(
+      ({ changed }) => {
+        if (changed && !disposed) opts.onChange([threadId]);
+      },
+      (err: unknown) => {
+        if (!disposed) bb.log.warn(`reading the usage bb recorded for ${threadId} failed: ${message(err)}`);
+      },
+    );
+  });
+
+  bb.events.on("experimental_thread.events", ({ thread }) => {
     if (harnessOf(thread.providerId).reader !== "events") return;
-    try {
-      const { changed } = await read(thread.id, thread.providerId, opts.overrides?.() ?? {});
-      if (changed) opts.onChange([thread.id]);
-    } catch (err) {
-      bb.log.warn(`reading the usage bb recorded for ${thread.id} failed: ${message(err)}`);
-    }
+    remember(providers, thread.id, thread.providerId);
+    return readSoon(thread.id);
   });
 
   return {
@@ -204,9 +221,15 @@ export function createEventReader(
       inFlight.clear();
       held.clear();
     },
+    dispose() {
+      disposed = true;
+      readSoon.dispose();
+    },
     async forget(threadId) {
       inFlight.delete(threadId);
       held.delete(threadId);
+      providers.delete(threadId);
+      readSoon.cancel(threadId);
       const { handle } = db();
       handle.transaction(() => {
         handle.prepare("DELETE FROM usage_records WHERE thread_id = ?").run(threadId);

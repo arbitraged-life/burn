@@ -299,7 +299,7 @@ describe("OMP session accounting", () => {
       },
       experimental_callHostRpc: ({ method, input }) => host.experimental_call(method as "reports", input as never),
     });
-    const source = createReportSource(bb, { onChange: () => {} });
+    const source = createReportSource(bb, { onChange: () => {}, quietMs: 0 });
     const report = async () => (await source.reportsOf([thread.id])).get(thread.id)?.report;
     const changed = (sequence: number) => harness.behavior.emitThreadEvent("experimental_thread.events", { thread, sequence });
     const append = (cost: number) => {
@@ -353,7 +353,7 @@ describe("OMP session accounting", () => {
       },
       experimental_callHostRpc: ({ method, input }) => host.experimental_call(method as "reports", input as never),
     });
-    const source = createReportSource(bb, { onChange: () => {} });
+    const source = createReportSource(bb, { onChange: () => {}, quietMs: 0 });
     try {
       const got = (await source.reportsOf([thread.id])).get(thread.id);
       expect(got).toMatchObject({ source: "log", report: { calls: 2, tokens: { input: 200, output: 100 }, cost: { total: 3 } } });

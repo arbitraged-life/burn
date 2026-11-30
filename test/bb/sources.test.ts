@@ -523,6 +523,26 @@ describe("createReportSource", () => {
     expect(s.calls).toHaveLength(before + 1);
   });
 
+  it("drops a deleted thread's open window, so its folded notices neither read nor announce it", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const s = setup({ [id(1)]: { host: A, provider: "acp-opencode", sessions: ["ses_one"] } });
+    s.costs[id(1)] = 7;
+    expect(await s.cost(id(1))).toEqual([7]);
+    const notice = () =>
+      s.harness.behavior.emitThreadEvent("experimental_thread.events", {
+        thread: makeThreadResponse({ id: id(1), providerId: "acp-opencode" }),
+        sequence: 1,
+      });
+    await notice();
+    await notice();
+    expect(s.changed).toEqual([[id(1)]]);
+    await s.source.forget(id(1));
+    const before = s.calls.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(s.changed).toEqual([[id(1)]]);
+    expect(s.calls).toHaveLength(before);
+  });
+
   it("asks the host for an Antigravity thread with its providerThreadId and priceOverrides, and refreshes on events and idle", async () => {
     const prices = { "gemini-4-hydrogen-high": { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 } };
     const s = setup(
