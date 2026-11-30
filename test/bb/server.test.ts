@@ -1041,6 +1041,67 @@ describe("what each call reads", () => {
     expect(list.mock.calls.filter(([prefix]) => String(prefix).startsWith("report:"))).toHaveLength(1);
   });
 
+  it("answers a repeated cost call from the rows it worked out, and works a row out again once its thread changes", async () => {
+    const s = await setup({ logs: { [THREAD]: [user(), assistant(2)] } });
+    const cost = async () => (await s.rpc<{ threads: { cost: number }[] }>("costs", { threadIds: [THREAD] })).threads[0]?.cost;
+    expect(await cost()).toBeCloseTo(2);
+    const listed = s.harness.sdk.callsTo("threads.experimental_listDescendants").length;
+    expect(await cost()).toBeCloseTo(2);
+    expect(await cost()).toBeCloseTo(2);
+    expect(s.harness.sdk.callsTo("threads.experimental_listDescendants")).toHaveLength(listed);
+    await s.spend(THREAD, assistant(3));
+    await vi.waitFor(async () => expect(await cost()).toBeCloseTo(5));
+  });
+
+  it("answers a row it held when the call started, even if a change drops it while other rows are worked out", async () => {
+    const s = await setup({ logs: { [THREAD]: [user(), assistant(2)], [CHILD]: [user(), assistant(1)] } });
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+    expect((await s.rpc<{ threads: { cost: number }[] }>("costs", { threadIds: [THREAD] })).threads[0]?.cost).toBeCloseTo(2);
+    const release = s.hold();
+    try {
+      const both = s.rpc<{ threads: { threadId: string; cost: number }[] }>("costs", { threadIds: [THREAD, CHILD] });
+      await settle();
+      // A discount change drops every held row while CHILD's figures are still being read.
+      await s.harness.behavior.setSettings({ discount: 20 });
+      release();
+      const { threads } = await both;
+      expect(threads.map((t) => t.threadId)).toEqual([THREAD, CHILD]);
+    } finally {
+      release();
+    }
+  });
+
+  it("works the rows out again when the Thread budget setting changes", async () => {
+    const s = await setup({ logs: { [THREAD]: [user(), assistant(2)] } });
+    const row = async () => (await s.rpc<{ threads: { budget: unknown; state: string }[] }>("costs", { threadIds: [THREAD] })).threads[0];
+    expect(await row()).toMatchObject({ budget: null, state: "none" });
+    await s.harness.behavior.setSettings({ threadBudget: 1 });
+    expect(await row()).toMatchObject({ budget: { amount: 1, source: "setting" }, state: "over" });
+  });
+
+  it("does not keep rows worked out while the child listing failed", async () => {
+    const s = await setup({ descendants: { [THREAD]: [CHILD] }, logs: { [THREAD]: [user(), assistant(2)], [CHILD]: [user(), assistant(1)] } });
+    let failing = true;
+    s.harness.inspection.sdk.stub("threads.experimental_listDescendants", async ({ threadIds }: { threadIds: readonly string[] }) => {
+      if (failing) throw new Error("bb is busy");
+      return { threads: threadIds.map((threadId) => ({ threadId, descendantIds: threadId === THREAD ? [CHILD] : [] })) };
+    });
+    const family = async () => (await s.rpc<{ threads: { familyCost: number | null }[] }>("costs", { threadIds: [THREAD] })).threads[0]?.familyCost;
+    expect(await family()).toBeNull();
+    failing = false;
+    expect(await family()).toBeCloseTo(3);
+  });
+
+  it("reads no figures for the over-budget flags when no thread can have a budget", async () => {
+    const others = Array.from({ length: 20 }, (_, n) => id(n));
+    const s = await setup({ logs: Object.fromEntries([THREAD, ...others].map((t) => [t, [user(), assistant(1)]])), listed: [row(THREAD), ...others.map((t) => row(t))] });
+    expect((await s.rpc<{ threads: unknown[] }>("overBudget", {})).threads).toEqual([]);
+    expect(s.hostAsked().filter((t) => others.includes(t))).toEqual([]);
+    await s.rpc("setBudget", { threadId: others[3], budget: 0.5 });
+    const flagged = await s.rpc<{ threads: { threadId: string }[] }>("overBudget", {});
+    expect(flagged.threads.map((t) => t.threadId)).toEqual([others[3]]);
+  });
+
   it("starts a fresh read when figures change while an older read is in flight", async () => {
     const s = await setup({ logs: { [THREAD]: [user(), assistant(2)] } });
     const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
