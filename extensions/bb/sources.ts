@@ -374,7 +374,7 @@ export function createReportSource(
     // Only pi's bridge names its session files after these ids.
     const stems = reader === "pi-log" ? new Set(sessionIds.map(sessionStem)) : new Set<string>();
     let parentSessionIds: string[] | undefined;
-    if (reader === "claude-log" && row.sourceThreadId) {
+    if ((reader === "claude-log" || reader === "antigravity-log") && row.sourceThreadId) {
       parentSessionIds = [...new Set(await identitiesOf(row.sourceThreadId))].slice(-SESSIONS_MAX);
     }
     return { at: now(), hostId, providerId: row.providerId, sessionIds, identified: identities.length > 0, stems, since: row.since, parentSessionIds };
@@ -602,6 +602,8 @@ export function createReportSource(
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     // Only the Claude and Antigravity readers price tokens from this table; pi and opencode record their own cost.
     const prices = harness === "claude" || harness === "antigravity" ? (opts.overrides?.() ?? {}) : {};
+    // The Claude and Antigravity readers leave out what a forked thread copied from its parent.
+    const forks = harness === "claude" || harness === "antigravity";
     for (let start = 0; start < threadIds.length; start += HOST_BATCH) {
       const batch = threadIds.slice(start, start + HOST_BATCH);
       // Taken before anything awaits, so news that arrives meanwhile, such as a new session file, outdates this read.
@@ -627,8 +629,9 @@ export function createReportSource(
             threads: batch.map((threadId) => ({
               threadId,
               sessionIds: facts.get(threadId)?.sessionIds ?? [threadId],
-            ...(harness === "claude" && facts.get(threadId)?.since !== undefined ? { since: facts.get(threadId)!.since! } : {}),
-            ...(harness === "claude" && facts.get(threadId)?.parentSessionIds !== undefined ? { parentSessionIds: facts.get(threadId)!.parentSessionIds! } : {}),
+            ...(forks && facts.get(threadId)?.since !== undefined ? { since: facts.get(threadId)!.since! } : {}),
+            ...(forks && facts.get(threadId)?.parentSessionIds !== undefined ? { parentSessionIds: facts.get(threadId)!.parentSessionIds! } : {}),
+            ...(harness === "antigravity" && facts.get(threadId)?.providerId ? { providerId: facts.get(threadId)!.providerId! } : {}),
             ...(hints.has(threadId) ? { sessionFile: hints.get(threadId)! } : {}),
           })),
           ...((harness === "claude" || harness === "antigravity") && Object.keys(prices).length > 0 ? { prices } : {}),

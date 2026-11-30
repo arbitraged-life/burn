@@ -552,6 +552,27 @@ describe("createReportSource", () => {
     expect(await s.cost(id(1))).toEqual([6]);
   });
 
+  it("asks for an Antigravity Provider + fork with its provider, creation time and parent's sessions", async () => {
+    const fork = id(1);
+    const parent = id(2);
+    const s = setup({
+      [fork]: { host: A, provider: "antigravity-plus", sessions: ["00000000-0000-0000-0000-000000000002"], source: parent },
+      [parent]: { host: A, provider: "antigravity-plus", sessions: ["00000000-0000-0000-0000-000000000001"] },
+    });
+    s.costs[fork] = 1;
+    s.costs[parent] = 1;
+    await s.source.reportsOf([fork, parent]);
+    const threads = (s.calls[0]?.input as { threads: Array<Record<string, unknown>> }).threads;
+    expect(threads.find((t) => t.threadId === fork)).toMatchObject({
+      providerId: "antigravity-plus",
+      since: expect.any(Number),
+      parentSessionIds: ["00000000-0000-0000-0000-000000000001"],
+    });
+    expect(threads.find((t) => t.threadId === parent)).toMatchObject({ providerId: "antigravity-plus" });
+    expect(threads.find((t) => t.threadId === parent)).not.toHaveProperty("since");
+    await s.harness.lifecycle.dispose();
+  });
+
   it("reads a thread of another provider again when bb says it went idle", async () => {
     const s = setup({ [id(1)]: { host: A, provider: "codex" } });
     s.rows.push(requestEvent(id(1), "go", "gpt-5.5"), usageEvent(id(1), CODEX_1));
@@ -1449,6 +1470,20 @@ it("preserves a saved Claude report when a later read has missing session identi
   const got = (await s.source.reportsOf([id(1)])).get(id(1));
   expect(got?.report.cost.total).toBe(4);
   expect(got?.report.coverageNote).toContain("last saved");
+  await s.harness.lifecycle.dispose();
+});
+
+it("preserves a saved Antigravity report when a later read is missing a transcript", async () => {
+  const opts: { coverageNote?: string } = {};
+  const s = setup({ [id(1)]: { host: A, provider: "antigravity-plus" } }, opts);
+  s.costs[id(1)] = 4;
+  expect(await s.cost(id(1))).toEqual([4]);
+  opts.coverageNote = "Partial Antigravity history: some session transcripts are unavailable.";
+  s.costs[id(1)] = 2;
+  s.tick(60_000);
+  const got = (await s.source.reportsOf([id(1)])).get(id(1));
+  expect(got?.report.cost.total).toBe(4);
+  expect(got?.report.coverageNote).toContain("last saved transcript report");
   await s.harness.lifecycle.dispose();
 });
 
