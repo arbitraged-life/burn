@@ -598,13 +598,13 @@ export function createReportSource(
 
   async function ask(
     hostId: string,
-    harness: "pi" | "omp" | "opencode" | "claude" | "antigravity",
+    harness: "pi" | "omp" | "opencode" | "claude" | "antigravity" | "kimi",
     threadIds: string[],
     answers: Map<string, LogReport | null>,
   ): Promise<void> {
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    // Only the Claude and Antigravity readers price tokens from this table; pi and opencode record their own cost.
-    const prices = harness === "claude" || harness === "antigravity" ? (opts.overrides?.() ?? {}) : {};
+    // Host readers that price tokens themselves take Burn's overrides; pi and opencode record their own cost.
+    const prices = harness === "claude" || harness === "antigravity" || harness === "kimi" ? (opts.overrides?.() ?? {}) : {};
     // The Claude and Antigravity readers leave out what a forked thread copied from its parent.
     const forks = harness === "claude" || harness === "antigravity";
     for (let start = 0; start < threadIds.length; start += HOST_BATCH) {
@@ -632,12 +632,12 @@ export function createReportSource(
             threads: batch.map((threadId) => ({
               threadId,
               sessionIds: facts.get(threadId)?.sessionIds ?? [threadId],
-            ...(forks && facts.get(threadId)?.since !== undefined ? { since: facts.get(threadId)!.since! } : {}),
-            ...(forks && facts.get(threadId)?.parentSessionIds !== undefined ? { parentSessionIds: facts.get(threadId)!.parentSessionIds! } : {}),
-            ...(harness === "antigravity" && facts.get(threadId)?.providerId ? { providerId: facts.get(threadId)!.providerId! } : {}),
-            ...(hints.has(threadId) ? { sessionFile: hints.get(threadId)! } : {}),
-          })),
-          ...((harness === "claude" || harness === "antigravity") && Object.keys(prices).length > 0 ? { prices } : {}),
+              ...((forks || harness === "kimi") && facts.get(threadId)?.since !== undefined ? { since: facts.get(threadId)!.since! } : {}),
+              ...(forks && facts.get(threadId)?.parentSessionIds !== undefined ? { parentSessionIds: facts.get(threadId)!.parentSessionIds! } : {}),
+              ...(harness === "antigravity" && facts.get(threadId)?.providerId ? { providerId: facts.get(threadId)!.providerId! } : {}),
+              ...(hints.has(threadId) ? { sessionFile: hints.get(threadId)! } : {}),
+            })),
+            ...((harness === "claude" || harness === "antigravity" || harness === "kimi") && Object.keys(prices).length > 0 ? { prices } : {}),
           },
           { hostId, timeoutMs: HOST_TIMEOUT_MS },
         );
@@ -653,11 +653,13 @@ export function createReportSource(
               ? "Claude transcripts"
               : harness === "antigravity"
                 ? "Antigravity transcripts"
-                : harness === "omp"
-                  ? "OMP session logs"
-                  : harness === "pi"
-                    ? "pi session logs"
-                    : "opencode's database";
+                : harness === "kimi"
+                  ? "Kimi Code logs"
+                  : harness === "omp"
+                    ? "OMP session logs"
+                    : harness === "pi"
+                      ? "pi session logs"
+                      : "opencode's database";
           bb.log.warn(`reading ${what} on ${hostId} failed, so Burn shows the last figures it read there and asks again after a growing wait: ${message(err)}`);
         }
         return;
@@ -681,7 +683,7 @@ export function createReportSource(
           const kept = await lastKept(threadId);
           // A session log is only ever appended to, so for pi and OMP a saved report with more spend is the fuller one.
           if (kept && (harness === "claude" || harness === "antigravity" ? kept.report.coverage !== "partial" : kept.report.cost.total > got.report.cost.total)) {
-            const what = harness === "omp" ? "OMP" : harness === "pi" ? "pi" : harness === "antigravity" ? "Antigravity" : "Claude";
+            const what = harness === "omp" ? "OMP" : harness === "pi" ? "pi" : harness === "antigravity" ? "Antigravity" : harness === "kimi" ? "Kimi Code" : "Claude";
             got = {
               ...kept,
               report: {
@@ -731,9 +733,9 @@ export function createReportSource(
     const reader = harnessOf(thread.providerId).reader;
     if (reader === "events") events.invalidate(thread.id);
     // These readers have no filesystem watch; read again after the provider finishes.
-    else if (reader === "opencode-db" || reader === "claude-log" || reader === "omp-log" || reader === "antigravity-log") {
+    else if (reader === "opencode-db" || reader === "claude-log" || reader === "omp-log" || reader === "antigravity-log" || reader === "kimi-log") {
       invalidate(thread.id);
-      if (reader === "claude-log" || reader === "omp-log" || thread.providerId === "opencode2") events.invalidate(thread.id);
+      if (reader === "claude-log" || reader === "omp-log" || reader === "kimi-log" || thread.providerId === "opencode2") events.invalidate(thread.id);
     }
     opts.onChange([thread.id]);
   }
@@ -758,11 +760,12 @@ export function createReportSource(
   const logChanged = throttleByKey(opts.quietMs ?? EVENT_READ_QUIET_MS, (threadId) => {
     if (disposed) return;
     invalidate(threadId);
-    if (logProviders.get(threadId) === "opencode2") events.invalidate(threadId);
+    const providerId = logProviders.get(threadId);
+    if (providerId === "opencode2" || providerId === "acp-kimi-code") events.invalidate(threadId);
     opts.onChange([threadId]);
   });
   bb.events.on("experimental_thread.events", ({ thread }) => {
-    if (!["opencode-db", "claude-log", "omp-log", "antigravity-log"].includes(harnessOf(thread.providerId).reader)) return;
+    if (!["opencode-db", "claude-log", "omp-log", "antigravity-log", "kimi-log"].includes(harnessOf(thread.providerId).reader)) return;
     remember(logProviders, thread.id, thread.providerId);
     logChanged(thread.id);
   });
@@ -797,7 +800,7 @@ export function createReportSource(
       });
       const factsInTime = await settlesBy(factsRun, until);
       // Nothing below awaits until every read is registered, so two callers never ask a host for the same thread.
-      const wanted = new Map<string, { hostId: string; harness: "pi" | "omp" | "opencode" | "claude" | "antigravity"; threadIds: string[] }>();
+      const wanted = new Map<string, { hostId: string; harness: "pi" | "omp" | "opencode" | "claude" | "antigravity" | "kimi"; threadIds: string[] }>();
       const eventTargets: Array<{ threadId: string; providerId: string }> = [];
       for (const { threadId, hostId, providerId } of looked) {
         if (fresh(threadId)) continue;
@@ -817,11 +820,13 @@ export function createReportSource(
             ? "claude"
             : reader === "antigravity-log"
               ? "antigravity"
-              : reader === "omp-log"
-                ? "omp"
-                : reader === "opencode-db"
-                  ? "opencode"
-                  : "pi";
+              : reader === "kimi-log"
+                ? "kimi"
+                : reader === "omp-log"
+                  ? "omp"
+                  : reader === "opencode-db"
+                    ? "opencode"
+                    : "pi";
         const key = `${hostId}:${harness}`;
         const group = wanted.get(key) ?? { hostId, harness, threadIds: [] };
         group.threadIds.push(threadId);
@@ -873,7 +878,8 @@ export function createReportSource(
         else if (
           facts.get(threadId)?.providerId === "claude-code" ||
           facts.get(threadId)?.providerId === "acp-omp" ||
-          facts.get(threadId)?.providerId === "opencode2"
+          facts.get(threadId)?.providerId === "opencode2" ||
+          facts.get(threadId)?.providerId === "acp-kimi-code"
         ) {
           const providerId = facts.get(threadId)!.providerId!;
           const fallback = await events.reportOf(threadId, providerId);
@@ -889,7 +895,9 @@ export function createReportSource(
                     ? "Limited coverage: OMP session logs are unavailable. Only BB's recorded usage is shown; model calls, tokens and timing may be missing."
                     : providerId === "opencode2"
                       ? "Limited coverage: OpenCode's database is unavailable. Only BB's recorded usage is shown; model calls, cost and child sessions may be missing."
-                      : "Limited coverage: saved history is unavailable; some subagent usage and earlier turns may be missing.",
+                      : providerId === "acp-kimi-code"
+                        ? "Limited coverage: Kimi Code session logs are unavailable. Only BB's recorded usage is shown; native agent calls, tokens and cost may be missing."
+                        : "Limited coverage: saved history is unavailable; some subagent usage and earlier turns may be missing.",
               },
             });
         }
