@@ -6,9 +6,11 @@ Burn puts a cost pill such as `$4.82 +$0.31` in pi's footer and in bb's prompt b
 
 ## Maintained fork
 
-The `personal` branch in [arbitraged-life/burn](https://github.com/arbitraged-life/burn) is our BB plugin source. It combines the OMP accounting correction ([upstream PR #13](https://github.com/kalindudc/burn/pull/13)) and optional CodeBurn integration ([upstream PR #14](https://github.com/kalindudc/burn/pull/14)). Those contribution branches remain separate; using this fork does not depend on upstream accepting them.
+The `personal` branch in [arbitraged-life/burn](https://github.com/arbitraged-life/burn) is our BB plugin source. It combines upstream Burn with the maintained optional CodeBurn integration. Upstream merged the OMP accounting contribution ([PR #13](https://github.com/kalindudc/burn/pull/13)) and refined partial-history handling in [b64a6c1](https://github.com/kalindudc/burn/commit/b64a6c12c161904a226440a8ba92044974693d79); this fork retains that upstream implementation. The CodeBurn contribution ([PR #14](https://github.com/kalindudc/burn/pull/14)) remains open and unmerged as of 2026-12-03, so Machine usage still requires the maintained fork.
 
 Install the reviewed fork revision, not the catalogue's upstream range. The branch command below follows `personal`; replace `personal` with a reviewed commit SHA to pin an installation. Changing an already-installed managed Git source requires BB's remove/reinstall flow: back up its settings and persistent plugin storage first. Burn keeps the same plugin ID and storage format. The standalone `codeburn` BB plugin is no longer needed once **Machine usage** is verified; keep the CodeBurn CLI, configuration, logs and caches.
+
+Fork maintenance and installation are separate. The existing [Scheduled upstream sync](https://github.com/arbitraged-life/burn/blob/main/.github/workflows/upstream-sync.yml) runs daily at 07:17 UTC from the fork's default `main` branch. It proposes upstream `main` against `personal` and checks a trial merge; it does not approve or merge the proposal, resolve conflicts, publish a release, or update an installed plugin. Review and merge manually, resolving conflicts while retaining the fork integration. An open proposal is reused rather than replaced with a proposal for every new upstream commit. After reviewing the resulting fork revision, update or replace the installed revision separately as described below.
 
 <p align="center">
   <img src="assets/screenshots/bb-chip-card.png" alt="The Burn card in bb, opened from the cost chip under the prompt box" width="760">
@@ -19,8 +21,8 @@ Install the reviewed fork revision, not the catalogue's upstream range. The bran
 **In bb**, for every thread, whatever harness runs it (pi, OpenCode, Codex, Claude Code or another):
 
 - A chip beside the context circle, with a card behind it that breaks the cost down and charts every call.
-- A Burn tab in the side panel that lists every prompt and adds the cost of child threads, such as minions.
-- A Burn page with **BB threads** for thread spend and optional **Machine usage** for CodeBurn's reports, settings and native exports.
+- A Burn tab in the side panel that charts cumulative thread spend, lists every prompt, and adds the cost of child threads, such as minions.
+- A Burn page with **BB threads** for spend by day, project, model and harness, including a cumulative hourly chart in the Day view, and optional **Machine usage** for CodeBurn's reports, settings and native exports.
 
 <table>
   <tr>
@@ -29,7 +31,7 @@ Install the reviewed fork revision, not the catalogue's upstream range. The bran
   </tr>
 </table>
 
-**In pi**, in the terminal, with or without bb:
+**In standalone pi**, in the terminal:
 
 - A pill in pi's status line.
 - A `/burn` overlay with four views: an overview, what each prompt cost, cost by model, and this project's spend across sessions.
@@ -45,7 +47,7 @@ Install the reviewed fork revision, not the catalogue's upstream range. The bran
 
 ## Install
 
-The bb plugin alone is enough in bb. The pi extension is optional: it adds the pill and `/burn` in pi's terminal, and in a bb thread it stops a run at its budget from inside pi, which is faster than stopping it through bb.
+Use the bb plugin in bb and the optional pi extension in standalone pi. The pi extension does not run inside bb, where Burn's plugin owns the display and budget stops.
 
 ```bash
 # bb plugin
@@ -70,7 +72,7 @@ Requirements: bb 0.49 or newer. Machine usage additionally requires the standalo
 
 Do not install the bb plugin from npm. The npm package ships only the pi extension, and bb needs the whole repository to build the plugin.
 
-Threads that are already running show their cost as soon as the bb plugin is installed.
+Threads that are already running show their cost as soon as the bb plugin is installed. If a bb-managed pi thread already loaded an older Burn pi extension, restart the thread after updating it so the old extension cannot apply its cached stop policy.
 
 ## Documentation
 
