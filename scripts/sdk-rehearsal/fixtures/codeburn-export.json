@@ -1,0 +1,21 @@
+{
+  "schema": "codeburn.export.v3",
+  "generated": "2026-10-18T16:00:00Z",
+  "currency": { "code": "USD", "rate": 1, "symbol": "$" },
+  "summary": [{ "period": "Custom", "cost": 17.5, "saved": 2, "apiCalls": 3, "sessions": 2, "projects": 1 }],
+  "periods": [{
+    "label": "Custom",
+    "daily": [
+      { "date": "2026-10-17", "cost": 10, "saved": 2, "apiCalls": 2, "sessions": 1, "inputTokens": 11, "outputTokens": 12, "cacheReadTokens": 13, "cacheWriteTokens": 14, "costBasis": { "recorded": 1 } },
+      { "date": "2026-10-18", "cost": 7.5, "saved": 0, "apiCalls": 1, "sessions": 1, "inputTokens": 5, "outputTokens": 6, "cacheReadTokens": 7, "cacheWriteTokens": 8, "costBasis": { "recorded": 1 } }
+    ],
+    "activity": [{ "activity": "Synthetic editing", "cost": 17.5, "share": 100, "turns": 3 }],
+    "models": [{ "model": "Synthetic", "cost": 17.5, "apiCalls": 3 }]
+  }],
+  "projects": [{ "project": "Synthetic sandbox", "cost": 17.5, "saved": 2, "apiCalls": 3, "sessions": 2 }],
+  "sessions": [{ "sessionId": "synthetic-one", "project": "Synthetic sandbox", "cost": 17.5 }],
+  "records": [{ "sessionId": "synthetic-one", "timestamp": "2026-10-18T15:00:00Z", "cost": 17.5 }],
+  "tools": [{ "tool": "Synthetic read", "calls": 2 }],
+  "mcp": [{ "server": "synthetic", "calls": 1 }],
+  "shellCommands": [{ "command": "synthetic", "calls": 1 }]
+}

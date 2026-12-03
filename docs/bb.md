@@ -129,3 +129,32 @@ These are in Burn's plugin settings.
 | Cache read discount (%) | empty | Replaces **Discount (%)** for cache reads. |
 | Cache write discount (%) | empty | Replaces **Discount (%)** for cache writes. |
 | CodeBurn CLI executable | `codeburn` | Optional machine-wide reports: CodeBurn 0.9.28+ on the selected machine's PATH, or an absolute executable path. No shell arguments. |
+
+## SDK upgrade rehearsal (maintainers)
+
+`.github/workflows/sdk-rehearsal.yml` is a read-only Linux compatibility check, not a release or a BB/Mac integration test. SDK-update pull requests targeting `personal` run the PR's maintained source twice: once with the SDK pin read from the PR's base `package.json`, and once with the PR's pin. Changes to the rehearsal workflow, runner or fixtures also trigger their own PR check. A rehearsal-tools PR targeting `main` checks the actual `personal` source instead of pretending `main` has the OMP/CodeBurn implementation.
+
+Manual dispatch requires an exact public npm SDK release such as `0.6.133`. Tags, ranges, prereleases, aliases, URLs, filesystem paths and registry options are rejected. Dispatch always checks out the current public `personal` branch, including when launched from `main`; the run prints its resolved source commit. Its baseline is that maintained checkout's SDK pin. The same source and synthetic fixtures are used in both lanes, so the comparison isolates the SDK and its dependencies rather than comparing two Burn implementations.
+
+GitHub discovers manual workflows from the default branch. Land this dedicated workflow and its `scripts/sdk-rehearsal*` tooling on `main` as well as `personal` before expecting the Actions “Run workflow” button or a dispatch against `main`. This does not require merging any unrelated implementation PR into `main`; the default branch's older implementation is never the manual rehearsal target.
+
+The runner creates disposable working copies and empty homes, removes inherited credentials and npm configuration from child environments, disables dependency lifecycle scripts, and fixes the SDK registry to `https://registry.npmjs.org/`. Both the public tarball/integrity metadata and the actual resolved SDK version/location are checked. Only disposable manifests and lockfiles change; the checked-out SDK pins and lockfiles stay untouched.
+
+The in-repository OMP fixture has two calls, 300 input / 150 output / 60 cache-read / 30 cache-write tokens, and $3 split into $1.50 input, $0.75 output, $0.375 cache read and $0.375 cache write. The public SDK fake-plugin and host-entry testing APIs exercise Burn's real server and host RPC code, including a plugin reload and persisted budget. A synthetic executable implements CodeBurn's export-file contract; `codeburnStatistics` crosses both RPC boundaries, parses its isolated `codeburn.export.v3` data, and checks nonzero summary, rows and token totals before and after reload. No installed CodeBurn, live BB instance, provider sign-in, real sessions or Mac data is used. Lane versions and accounting totals are printed; mismatches identify the first differing output path. Only filesystem report mtimes are excluded from output comparison.
+
+Local smoke commands, from the maintained `personal` checkout with Node 24 and npm on PATH:
+
+```bash
+node --test scripts/sdk-rehearsal.test.mjs
+node scripts/sdk-rehearsal.mjs . package.json
+node scripts/sdk-rehearsal.mjs . package.json 0.6.133
+```
+
+The second command is the same-pin control; the third uses a different public candidate without updating the project's pin. To use the discovery/default-branch tooling with a sibling maintained checkout named `burn-workflow-personal`:
+
+```bash
+node --test scripts/sdk-rehearsal.test.mjs
+node scripts/sdk-rehearsal.mjs ../burn-workflow-personal ../burn-workflow-personal/package.json 0.6.133
+```
+
+For a local SDK-update PR comparison, replace the baseline argument with the base revision's `package.json`; omit the candidate argument to read the maintained PR checkout's pin. These commands install public dependencies only inside disposable copies and remove those copies on exit. They do not build, release, publish or change live configuration.
