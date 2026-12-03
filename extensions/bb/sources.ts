@@ -195,7 +195,7 @@ export function createReportSource(
   let disposed = false;
   // Bumped by every change, so a read that raced the change is not kept as current.
   const versions = new Map<string, number>();
-  const saved = new Map<string, number>();
+  const saved = new Map<string, { at: number; partial: boolean }>();
   // Bumped by reprice, so a host read that started before a price change does not persist or cache old-price figures.
   let priceGeneration = 0;
   // A host that failed, when it last did and how long it is left alone. Present from its first failure until
@@ -553,7 +553,10 @@ export function createReportSource(
   }
 
   function invalidate(threadId: string): void {
-    reports.delete(threadId);
+    const held = reports.get(threadId);
+    // Reread on the next request, but keep live OMP progress if the remaining log shrinks to a stale copy.
+    if (held?.got?.report.coverage === "partial" && facts.get(threadId)?.providerId === "acp-omp") held.checkedAt = Number.NEGATIVE_INFINITY;
+    else reports.delete(threadId);
     reading.delete(threadId);
     remember(versions, threadId, (versions.get(threadId) ?? 0) + 1);
   }
@@ -578,10 +581,12 @@ export function createReportSource(
   const hosts = createHostWatch(bb, { onConnect: hostConnected, now });
 
   async function save(threadId: string, got: LogReport, gen: number): Promise<void> {
-    if (gen !== priceGeneration || saved.get(threadId) === got.at) return;
+    const prior = saved.get(threadId);
+    const partial = got.report.coverage === "partial";
+    if (gen !== priceGeneration || (prior?.at === got.at && prior.partial === partial)) return;
     try {
       await bb.storage.kv.set(logKey(threadId), { report: got.report, at: got.at });
-      remember(saved, threadId, got.at);
+      remember(saved, threadId, { at: got.at, partial });
     } catch (err) {
       bb.log.warn(`saving the log report of ${threadId} failed: ${message(err)}`);
     }
@@ -679,13 +684,17 @@ export function createReportSource(
           else if (report !== null) missing.delete(threadId);
         }
         let got: LogReport | null = report !== null && at !== null ? { report, at, source: "log" } : null;
-        let preserveKept = false;
+        let toSave = got;
         if (gen === priceGeneration && got?.report.coverage === "partial") {
           const kept = await lastKept(threadId);
-          // A session log is only ever appended to, so for pi and OMP a saved report with more spend is the fuller one.
-          if (kept && (harness === "claude" || harness === "antigravity" ? kept.report.coverage !== "partial" : kept.report.cost.total > got.report.cost.total)) {
-            // The warning belongs to this read, not to the durable snapshot used again after reload.
-            preserveKept = true;
+          const completeOmp = harness === "omp" && kept !== null && kept.report.coverage !== "partial";
+          // Partial OMP progress is useful live, but it cannot replace complete calls and tokens in storage.
+          if (completeOmp || harness === "pi") toSave = null;
+          const useKept = kept && (harness === "claude" || harness === "antigravity"
+            ? kept.report.coverage !== "partial"
+            : kept.report.cost.total > got.report.cost.total || (completeOmp && kept.report.cost.total === got.report.cost.total));
+          if (useKept) {
+            toSave = null;
             const what = harness === "omp" ? "OMP" : harness === "pi" ? "pi" : harness === "antigravity" ? "Antigravity" : harness === "kimi" ? "Kimi Code" : "Claude";
             got = {
               ...kept,
@@ -696,12 +705,16 @@ export function createReportSource(
               },
             };
           }
+          const previous = harness === "omp" ? reports.get(threadId)?.got : null;
+          if (previous?.report.coverage === "partial" && previous.report.cost.total > got.report.cost.total) {
+            got = previous;
+            toSave = null;
+          }
         }
         answers.set(threadId, got);
-        if (!current) continue;
+        if (gen !== priceGeneration || (versions.get(threadId) ?? 0) !== seen.get(threadId)) continue;
         remember(reports, threadId, { got, checkedAt }, REPORTS_MAX);
-        // A partial pi report is shown but never saved, so the last complete one, with its days, stays to fall back on.
-        if (got && !preserveKept && !(harness === "pi" && got.report.coverage === "partial")) await save(threadId, got, gen);
+        if (toSave) await save(threadId, toSave, gen);
       }
     }
   }

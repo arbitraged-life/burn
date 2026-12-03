@@ -1452,7 +1452,11 @@ describe("OMP source recovery", () => {
   });
 });
 
-it.each(["omp", "claude"] as const)("preserves a complete %s snapshot across reload and repeated partial-history reads", async (kind) => {
+it.each([
+  { kind: "omp", missingCost: 2 },
+  { kind: "omp", missingCost: 0 },
+  { kind: "claude", missingCost: 0 },
+])("preserves a complete $kind snapshot across reload and repeated partial-history reads (missingCost=$missingCost)", async ({ kind, missingCost }) => {
   const dir = mkdtempSync(join(tmpdir(), "burn-saved-history-"));
   dirs.push(dir);
   const project = join(dir, "project");
@@ -1461,7 +1465,7 @@ it.each(["omp", "claude"] as const)("preserves a complete %s snapshot across rel
   const timestamp = "2026-10-18T12:00:00.000Z";
   const files = sessionIds.map((sessionId, index) => {
     const entries = kind === "omp"
-      ? [{ type: "session", version: 3, id: sessionId, timestamp }, user(), assistant(index + 1)]
+      ? [{ type: "session", version: 3, id: sessionId, timestamp }, user(), assistant(index === 0 ? 1 : missingCost)]
       : [{
         type: "assistant", timestamp, sessionId,
         message: { id: `message-${sessionId}`, model: "claude-opus-5-5", usage: { input_tokens: 100, output_tokens: 50 } },
@@ -1489,6 +1493,18 @@ it.each(["omp", "claude"] as const)("preserves a complete %s snapshot across rel
   });
   let source = createReportSource(bb, { onChange: () => {}, quietMs: 0 });
   try {
+    if (kind === "omp" && missingCost === 0) {
+      // Discovering an older, free session adds calls and tokens without changing spend or the newest mtime.
+      const free = files[1]!;
+      rmSync(free.path);
+      const first = (await source.reportsOf([thread.id])).get(thread.id)!;
+      expect(first.report).toMatchObject({ calls: 1, cost: { total: 1 }, coverage: "partial" });
+      expect(await bb.storage.kv.get(`log:${thread.id}`)).toEqual({ report: first.report, at: first.at });
+      writeFileSync(free.path, free.content);
+      const older = new Date(Date.parse(timestamp) - 1_000);
+      utimesSync(free.path, older, older);
+      source.invalidate(thread.id);
+    }
     const complete = (await source.reportsOf([thread.id])).get(thread.id)!;
     expect(complete.report).toMatchObject({ calls: 2, tokens: { input: 200, output: 100 } });
     expect(complete.report.coverage).not.toBe("partial");
@@ -1506,6 +1522,10 @@ it.each(["omp", "claude"] as const)("preserves a complete %s snapshot across rel
         report: { ...complete.report, coverage: "partial", coverageNote: expect.stringContaining("last saved") },
       });
       expect.soft(await bb.storage.kv.get(`log:${thread.id}`)).toEqual(snapshot);
+      if (sequence === 10) {
+        source.dispose();
+        source = createReportSource(bb, { onChange: () => {}, quietMs: 0 });
+      }
     }
 
     writeFileSync(files[1]!.path, files[1]!.content);

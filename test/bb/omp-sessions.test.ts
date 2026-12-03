@@ -318,7 +318,7 @@ describe("OMP session accounting", () => {
 
       append(2);
       await changed(11);
-      expect(await report()).toMatchObject({ cost: { total: 3 }, coverage: "partial", coverageNote: expect.stringContaining("some recorded sessions") });
+      expect(await report()).toMatchObject({ cost: { total: 3 }, calls: complete!.calls, coverage: "partial" });
 
       append(4);
       await changed(12);
@@ -327,10 +327,11 @@ describe("OMP session accounting", () => {
       append(8);
       await changed(13);
       expect(await report()).toMatchObject({ calls: 4, cost: { total: 15 }, coverage: "partial" });
+      expect(await bb.storage.kv.get(`log:${thread.id}`)).toMatchObject({ report: complete });
 
       rmSync(path);
       await changed(14);
-      expect(await report()).toMatchObject({ cost: { total: 15 }, coverage: "partial", coverageNote: expect.stringContaining("last saved") });
+      expect(await report()).toMatchObject({ cost: { total: 15 }, calls: 4, coverage: "partial" });
     } finally {
       source.dispose();
       await host.experimental_dispose();
