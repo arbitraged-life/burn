@@ -119,6 +119,8 @@ comment on the PR is updated only when evidence changes, including recovery; a n
 run URL alone does not trigger an edit. Token-created PRs do not trigger ordinary
 PR workflows, so this workflow performs TypeScript and test validation in a
 separate read-only job. Merge conflicts or language failures remain failed checks.
+Before posting, the workflow checks the live target branch ref against the validated
+base SHA, not the PR's potentially stale base metadata.
 Only trusted default-branch code runs with branch/PR-write permissions.
 
 Workflow differences are evidence, not a speculative push ban: normal new-branch
