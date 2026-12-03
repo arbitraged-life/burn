@@ -105,6 +105,10 @@ on the fork's default `main`; that branch hosts automation, not the maintained p
 [Renovate](renovate.json) proposes dependency updates to `personal`.
 [Mergify](.mergify.yml) reports drafts, conflicts, and outstanding change requests
 on PRs into `personal` or `main`. Neither bot approves or merges those PRs.
+Mend Bolt's free dependency scanning is configured in [`.whitesource`](.whitesource):
+vulnerabilities remain failing checks, and reports include low-severity findings.
+GitHub Issues is enabled for vulnerability reports, not as a replacement task tracker.
+Bolt is limited to five scans per repository per day and does not merge updates.
 
 Only one same-fork sync PR stays open at a time. Its actual immutable head may
 be a manually reconciled merge, not raw upstream `main`; it is never force-pushed.
