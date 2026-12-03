@@ -9,10 +9,11 @@ import { HOST_BATCH } from "../../extensions/bb/host/contract.js";
 import { createHostEntry } from "../../extensions/bb/host/entry.js";
 import { sessionFile } from "../../extensions/bb/host/pi-sessions.js";
 import type { EventRow } from "../../extensions/bb/ledger.js";
+import { EVENT_READ_QUIET_MS } from "../../extensions/bb/events.js";
 import { createThreadDirectory } from "../../extensions/bb/directory.js";
 import { createReportSource } from "../../extensions/bb/sources.js";
 import { assistant, sampleReport, user } from "../helpers.js";
-import { CODEX_1, CODEX_1_2, CODEX_2, listEvents, requestEvent, usageEvent } from "./fixtures.js";
+import { CODEX_1, CODEX_1_2, CODEX_2, costEvent, event, listEvents, requestEvent, usageEvent } from "./fixtures.js";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -31,7 +32,7 @@ type Thread = { host: string | null; provider?: string; status?: "active" | "idl
 /** A source over fake threads; each host answers with `costs[threadId]`, or throws when listed in `offline`. */
 function setup(
   threads: Record<string, Thread>,
-  opts: { offline?: string[]; disconnected?: string[]; listFails?: boolean; directory?: boolean; coverageNote?: string; retryMs?: number; retryMax?: number; hostWaitStepsMs?: number[] } = {},
+  opts: { offline?: string[]; disconnected?: string[]; listFails?: boolean; directory?: boolean; coverageNote?: string; retryMs?: number; retryMax?: number; hostWaitStepsMs?: number[]; denied?: Set<string>; searched?: string[]; sessionFileOf?: (threadId: string) => Promise<string | null>; overrides?: () => Record<string, { input: number; output: number; cacheRead: number; cacheWrite: number }>; eventsHook?: () => Promise<void> } = {},
 ) {
   const costs: Record<string, number> = {};
   const rows: EventRow[] = [];
@@ -87,7 +88,7 @@ function setup(
         },
         events: {
           list: async (args: Parameters<ReturnType<typeof listEvents>>[0]) => {
-            if (!args.types?.includes("thread/identity")) return listEvents(() => rows)(args);
+            if (!args.types?.includes("thread/identity")) { if (opts.eventsHook) await opts.eventsHook(); return listEvents(() => rows)(args); }
             // One identity event per entry of `sessions`, paged as bb pages them.
             const identities = (threads[args.threadId]?.sessions ?? [`pi_${args.threadId}`]).map(
               (providerThreadId, n) => ({ type: "thread/identity", threadId: args.threadId, seq: n + 1, data: { providerThreadId } }) as unknown as EventRow,
@@ -119,13 +120,15 @@ function setup(
       return {
         dir: "/home/me/.bb/pi-bridge-sessions",
         reports: input.threads.map(({ threadId }) =>
-          threadId in costs
+          opts.denied?.has(threadId)
+            ? { threadId, report: null, at: null, error: `EACCES: permission denied, stat '/home/me/.bb/pi-bridge-sessions/pi_${threadId}.jsonl'` }
+            : threadId in costs
             ? {
                 threadId,
                 report: { ...costOf(costs[threadId]!), ...(opts.coverageNote ? { coverageNote: opts.coverageNote, coverage: "partial" } : {}) },
                 at: 1000 * costs[threadId]!,
               }
-            : { threadId, report: null, at: null },
+            : { threadId, report: null, at: null, ...(opts.searched ? { searched: opts.searched } : {}) },
         ),
       };
     },
@@ -138,6 +141,8 @@ function setup(
     ...(opts.retryMs === undefined ? {} : { retryMs: opts.retryMs }),
     ...(opts.retryMax === undefined ? {} : { retryMax: opts.retryMax }),
     ...(opts.hostWaitStepsMs === undefined ? {} : { hostWaitStepsMs: opts.hostWaitStepsMs }),
+    ...(opts.sessionFileOf === undefined ? {} : { sessionFileOf: opts.sessionFileOf }),
+    ...(opts.overrides === undefined ? {} : { overrides: opts.overrides }),
   });
   const asked = (hostId?: string) =>
     calls
@@ -519,6 +524,76 @@ describe("createReportSource", () => {
     expect(s.calls).toHaveLength(before + 1);
   });
 
+  it("drops a deleted thread's open window, so its folded notices neither read nor announce it", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const s = setup({ [id(1)]: { host: A, provider: "acp-opencode", sessions: ["ses_one"] } });
+    s.costs[id(1)] = 7;
+    expect(await s.cost(id(1))).toEqual([7]);
+    const notice = () =>
+      s.harness.behavior.emitThreadEvent("experimental_thread.events", {
+        thread: makeThreadResponse({ id: id(1), providerId: "acp-opencode" }),
+        sequence: 1,
+      });
+    await notice();
+    await notice();
+    expect(s.changed).toEqual([[id(1)]]);
+    await s.source.forget(id(1));
+    const before = s.calls.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(s.changed).toEqual([[id(1)]]);
+    expect(s.calls).toHaveLength(before);
+  });
+
+  it("asks the host for an Antigravity thread with its providerThreadId and priceOverrides, and refreshes on events and idle", async () => {
+    const prices = { "gemini-4-hydrogen-high": { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 } };
+    const s = setup(
+      { [id(1)]: { host: A, provider: "acp-antigravity", sessions: ["1f103e41-c956-49f8-aa67-795c095fa3a7"] } },
+      { overrides: () => prices },
+    );
+    s.costs[id(1)] = 3;
+    expect(await s.cost(id(1))).toEqual([3]);
+    expect(s.calls[0]?.input).toMatchObject({
+      harness: "antigravity",
+      prices,
+      threads: [{ threadId: id(1), sessionIds: ["1f103e41-c956-49f8-aa67-795c095fa3a7", id(1)] }],
+    });
+    expect(await s.source.harnessOf(id(1))).toMatchObject({ reader: "antigravity-log", cacheInInput: false, perCall: true });
+    s.costs[id(1)] = 5;
+    await s.harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({ id: id(1), providerId: "acp-antigravity" }),
+      sequence: 2,
+    });
+    expect(s.changed).toEqual([[id(1)]]);
+    expect(await s.cost(id(1))).toEqual([5]);
+    s.costs[id(1)] = 6;
+    await s.harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: id(1), providerId: "acp-antigravity", status: "idle" }),
+      lastAssistantText: null,
+    });
+    expect(await s.cost(id(1))).toEqual([6]);
+  });
+
+  it("asks for an Antigravity Provider + fork with its provider, creation time and parent's sessions", async () => {
+    const fork = id(1);
+    const parent = id(2);
+    const s = setup({
+      [fork]: { host: A, provider: "antigravity-plus", sessions: ["00000000-0000-0000-0000-000000000002"], source: parent },
+      [parent]: { host: A, provider: "antigravity-plus", sessions: ["00000000-0000-0000-0000-000000000001"] },
+    });
+    s.costs[fork] = 1;
+    s.costs[parent] = 1;
+    await s.source.reportsOf([fork, parent]);
+    const threads = (s.calls[0]?.input as { threads: Array<Record<string, unknown>> }).threads;
+    expect(threads.find((t) => t.threadId === fork)).toMatchObject({
+      providerId: "antigravity-plus",
+      since: expect.any(Number),
+      parentSessionIds: ["00000000-0000-0000-0000-000000000001"],
+    });
+    expect(threads.find((t) => t.threadId === parent)).toMatchObject({ providerId: "antigravity-plus" });
+    expect(threads.find((t) => t.threadId === parent)).not.toHaveProperty("since");
+    await s.harness.lifecycle.dispose();
+  });
+
   it("reads a thread of another provider again when bb says it went idle", async () => {
     const s = setup({ [id(1)]: { host: A, provider: "codex" } });
     s.rows.push(requestEvent(id(1), "go", "gpt-5.5"), usageEvent(id(1), CODEX_1));
@@ -627,7 +702,8 @@ describe("createReportSource", () => {
     expect(sent).toEqual([[id(1)], ["pi_started", id(1)]]);
     await s.source.forget(id(1));
     await s.source.reportsOf([id(1)]);
-    expect(s.harness.inspection.sdk.callsTo("threads.events.list")).toHaveLength(3);
+    const identityLists = s.harness.inspection.sdk.callsTo("threads.events.list").filter(([a]) => (a as { types?: string[] }).types?.includes("thread/identity"));
+    expect(identityLists).toHaveLength(3);
   });
 
   it("reads every page of a thread's session identities, so a thread resumed many times still finds its newest session", async () => {
@@ -1138,6 +1214,153 @@ describe("createReportSource and a host that fails", () => {
   });
 });
 
+describe("pi threads with no session log", () => {
+  const SEARCHED = ["/data/bb/plugins/provider-pi/bridge-data/sessions", "/home/me/.bb/pi-bridge-sessions"];
+
+  it("flags one that finished a turn, with the folders searched, and logs its machine once", async () => {
+    const s = setup({ [id(1)]: { host: A }, [id(2)]: { host: A }, [id(3)]: { host: A } }, { searched: SEARCHED });
+    s.rows.push(event(id(1), "turn/completed", {}), event(id(2), "turn/completed", {}));
+    expect(await s.cost(id(1), id(2), id(3))).toEqual([null, null, null]);
+    await vi.waitFor(() => expect(s.source.missingLog(id(2))).toEqual({ searched: SEARCHED }));
+    expect(s.source.missingLog(id(1))).toEqual({ searched: SEARCHED });
+    expect(s.source.missingLog(id(3))).toBeNull();
+    const warned = s.warnings().filter((w) => w.includes("has finished a turn"));
+    expect(warned).toHaveLength(1);
+    expect(warned[0]).toContain(A);
+    expect(warned[0]).toContain(SEARCHED.join(", "));
+    expect(s.changed.flat().sort()).toEqual([id(1), id(2)]);
+    await s.harness.lifecycle.dispose();
+  });
+
+  it("asks bb once per thread, and again for one that had not run once its status changes", async () => {
+    const s = setup({ [id(1)]: { host: A } }, { searched: SEARCHED });
+    await s.cost(id(1));
+    const turnLists = () => s.harness.inspection.sdk.callsTo("threads.events.list").filter(([a]) => (a as { types?: string[] }).types?.includes("turn/completed"));
+    await vi.waitFor(() => expect(turnLists()).toHaveLength(1));
+    s.tick(60_000);
+    await s.cost(id(1));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(turnLists()).toHaveLength(1);
+    s.rows.push(event(id(1), "turn/completed", {}));
+    await s.harness.behavior.emitThreadEvent("thread.idle", { thread: makeThreadResponse({ id: id(1), providerId: "pi", status: "idle" }), lastAssistantText: null });
+    s.tick(60_000);
+    await s.cost(id(1));
+    await vi.waitFor(() => expect(s.source.missingLog(id(1))).not.toBeNull());
+    expect(turnLists()).toHaveLength(2);
+    await s.harness.lifecycle.dispose();
+  });
+
+  it("marks the last figures it read once the log is gone, and clears the flag when a log appears", async () => {
+    const s = setup({ [id(1)]: { host: A } }, { searched: SEARCHED });
+    s.costs[id(1)] = 4;
+    expect(await s.cost(id(1))).toEqual([4]);
+    delete s.costs[id(1)];
+    s.rows.push(event(id(1), "turn/completed", {}));
+    s.tick(60_000);
+    expect(await s.cost(id(1))).toEqual([4]);
+    await vi.waitFor(() => expect(s.source.missingLog(id(1))).not.toBeNull());
+    s.tick(60_000);
+    const kept = (await s.source.reportsOf([id(1)])).get(id(1));
+    expect(kept?.report).toMatchObject({ cost: { total: 4 }, coverage: "partial", coverageNote: expect.stringContaining("can no longer find") });
+    s.costs[id(1)] = 6;
+    s.tick(60_000);
+    expect(await s.cost(id(1))).toEqual([6]);
+    expect(s.source.missingLog(id(1))).toBeNull();
+    await s.harness.lifecycle.dispose();
+  });
+
+  it("flags a thread whose only session bb named after the thread itself", async () => {
+    const s = setup({ [id(1)]: { host: A, sessions: [id(1)] } }, { searched: SEARCHED });
+    s.rows.push(event(id(1), "turn/completed", {}));
+    await s.cost(id(1));
+    await vi.waitFor(() => expect(s.source.missingLog(id(1))).toEqual({ searched: SEARCHED }));
+    await s.harness.lifecycle.dispose();
+  });
+
+  it("flags nothing when the host did not say where it looked, or knew the thread only by its id", async () => {
+    const s = setup({ [id(1)]: { host: A }, [id(2)]: { host: A, sessions: [] } });
+    s.rows.push(event(id(1), "turn/completed", {}), event(id(2), "turn/completed", {}));
+    expect(await s.cost(id(1), id(2))).toEqual([null, null]);
+    await new Promise((r) => setTimeout(r, 20));
+    expect([s.source.missingLog(id(1)), s.source.missingLog(id(2))]).toEqual([null, null]);
+    expect(s.warnings().filter((w) => w.includes("has finished a turn"))).toEqual([]);
+    await s.harness.lifecycle.dispose();
+  });
+
+  it("flags a thread as soon as it goes idle after its first turn, without waiting for the held answer to expire", async () => {
+    const s = setup({ [id(1)]: { host: A, status: "active" } }, { searched: SEARCHED });
+    await s.cost(id(1));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(s.source.missingLog(id(1))).toBeNull();
+    s.rows.push(event(id(1), "turn/completed", {}));
+    await s.harness.behavior.emitThreadEvent("thread.idle", { thread: makeThreadResponse({ id: id(1), providerId: "pi", status: "idle" }), lastAssistantText: null });
+    await s.cost(id(1));
+    await vi.waitFor(() => expect(s.source.missingLog(id(1))).toEqual({ searched: SEARCHED }));
+    await s.harness.lifecycle.dispose();
+  });
+
+  it("keeps nothing from a read that a new session file outdated while it looked the file up", async () => {
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((r) => (release = r));
+    let slow = true;
+    let lookingUp = false;
+    const s = setup({ [id(1)]: { host: A } }, {
+      sessionFileOf: async () => {
+        lookingUp = true;
+        if (slow) await held;
+        return "/custom/pi_one.jsonl";
+      },
+    });
+    s.costs[id(1)] = 2;
+    const first = s.cost(id(1));
+    await vi.waitFor(() => expect(lookingUp).toBe(true));
+    s.source.invalidate(id(1));
+    release();
+    expect(await first).toEqual([2]);
+    expect(await s.bb.storage.kv.get(`log:${id(1)}`)).toBeUndefined();
+    slow = false;
+    s.costs[id(1)] = 6;
+    expect(await s.cost(id(1))).toEqual([6]);
+    expect(await s.bb.storage.kv.get(`log:${id(1)}`)).toMatchObject({ report: { cost: { total: 6 } } });
+    await s.harness.lifecycle.dispose();
+  });
+
+  it("gives the host the session file the thread's pi named, and reads again when told to", async () => {
+    const files: Record<string, string> = { [id(1)]: "/custom/pi_one.jsonl" };
+    const s = setup({ [id(1)]: { host: A }, [id(2)]: { host: A } }, { sessionFileOf: async (t) => files[t] ?? null });
+    s.costs[id(1)] = 2;
+    await s.cost(id(1), id(2));
+    const threads = (s.calls[0]?.input as { threads: { threadId: string; sessionFile?: string }[] }).threads;
+    expect(threads.find((t) => t.threadId === id(1))?.sessionFile).toBe("/custom/pi_one.jsonl");
+    expect(threads.find((t) => t.threadId === id(2))).not.toHaveProperty("sessionFile");
+    await s.cost(id(1));
+    expect(s.calls).toHaveLength(1);
+    s.source.invalidate(id(1));
+    await s.cost(id(1));
+    expect(s.calls).toHaveLength(2);
+    await s.harness.lifecycle.dispose();
+  });
+});
+
+it("keeps the last figures of a thread whose log the host may not read, and logs that host once", async () => {
+  const denied = new Set<string>();
+  const s = setup({ [id(1)]: { host: A }, [id(2)]: { host: A }, [id(3)]: { host: A } }, { denied });
+  s.costs[id(1)] = 4;
+  s.costs[id(3)] = 2;
+  expect(await s.cost(id(1), id(2), id(3))).toEqual([4, null, 2]);
+  denied.add(id(1));
+  denied.add(id(2));
+  s.costs[id(3)] = 5;
+  s.tick(60_000);
+  expect(await s.cost(id(1), id(2), id(3))).toEqual([4, null, 5]);
+  s.tick(60_000);
+  expect(await s.cost(id(1), id(2), id(3))).toEqual([4, null, 5]);
+  const denials = s.warnings().filter((w) => w.includes("EACCES"));
+  expect(denials).toHaveLength(1);
+  expect(denials[0]).toContain(A);
+  await s.harness.lifecycle.dispose();
+});
+
 describe("createReportSource with the real host entry", () => {
   it("reads a pi session log on the host and updates as soon as the host signals a change", async () => {
     const dir = mkdtempSync(join(tmpdir(), "burn-sources-"));
@@ -1147,7 +1370,7 @@ describe("createReportSource with the real host entry", () => {
     const header = { type: "session", version: 3, id: "s", timestamp: "2026-10-18T12:00:00.000Z", cwd: "/tmp" };
     writeFileSync(file, [header, user(), assistant(1.5)].map((e) => `${JSON.stringify(e)}\n`).join(""));
     let listener: ExperimentalHostWatchListener | null = null;
-    const host = experimental_createHostEntryHarness(createHostEntry({ dir }), {
+    const host = experimental_createHostEntryHarness(createHostEntry({ piDirs: () => [dir] }), {
       experimental_watch: (_options, l) => {
         listener = l;
         return { dispose: async () => undefined };
@@ -1205,7 +1428,35 @@ describe("Claude transcript source selection", () => {
   });
 });
 
-it.each(["omp", "claude"] as const)("preserves a complete %s snapshot across reload and repeated partial-history reads", async (kind) => {
+describe("OMP source recovery", () => {
+  it("coalesces live notices while refreshing cached OMP fallback usage", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const s = setup({ [id(1)]: { host: A, provider: "acp-omp", sessions: ["omp_native"] } });
+    s.rows.push(requestEvent(id(1), "go", "gpt-5.5"), costEvent(id(1), 2));
+    expect(await s.cost(id(1))).toEqual([2]);
+    await s.harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({ id: id(1), providerId: "acp-omp" }), sequence: s.rows.length,
+    });
+    expect(await s.cost(id(1))).toEqual([2]);
+    s.rows.push(costEvent(id(1), 3));
+    await s.harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({ id: id(1), providerId: "acp-omp" }), sequence: s.rows.length,
+    });
+    expect(s.changed).toEqual([[id(1)]]);
+    expect(await s.cost(id(1))).toEqual([2]);
+    await vi.advanceTimersByTimeAsync(EVENT_READ_QUIET_MS);
+    expect(s.changed).toEqual([[id(1)], [id(1)]]);
+    expect(await s.cost(id(1))).toEqual([3]);
+    s.source.dispose();
+    await s.harness.lifecycle.dispose();
+  });
+});
+
+it.each([
+  { kind: "omp", missingCost: 2 },
+  { kind: "omp", missingCost: 0 },
+  { kind: "claude", missingCost: 0 },
+])("preserves a complete $kind snapshot across reload and repeated partial-history reads (missingCost=$missingCost)", async ({ kind, missingCost }) => {
   const dir = mkdtempSync(join(tmpdir(), "burn-saved-history-"));
   dirs.push(dir);
   const project = join(dir, "project");
@@ -1214,7 +1465,7 @@ it.each(["omp", "claude"] as const)("preserves a complete %s snapshot across rel
   const timestamp = "2026-10-18T12:00:00.000Z";
   const files = sessionIds.map((sessionId, index) => {
     const entries = kind === "omp"
-      ? [{ type: "session", version: 3, id: sessionId, timestamp }, user(), assistant(index + 1)]
+      ? [{ type: "session", version: 3, id: sessionId, timestamp }, user(), assistant(index === 0 ? 1 : missingCost)]
       : [{
         type: "assistant", timestamp, sessionId,
         message: { id: `message-${sessionId}`, model: "claude-opus-5-5", usage: { input_tokens: 100, output_tokens: 50 } },
@@ -1230,7 +1481,7 @@ it.each(["omp", "claude"] as const)("preserves a complete %s snapshot across rel
   const identities = sessionIds.map((providerThreadId, index) => ({
     type: "thread/identity", threadId: thread.id, seq: index + 1, data: { providerThreadId },
   }) as unknown as EventRow);
-  const host = experimental_createHostEntryHarness(createHostEntry({ dir: join(dir, "pi"), ompDir: dir, claudeDir: dir }));
+  const host = experimental_createHostEntryHarness(createHostEntry({ piDirs: () => [join(dir, "pi")], ompDir: dir, claudeDir: dir }));
   const { bb, harness } = createFakePluginHost({
     pluginId: "burn",
     sdk: {
@@ -1240,8 +1491,20 @@ it.each(["omp", "claude"] as const)("preserves a complete %s snapshot across rel
     },
     experimental_callHostRpc: ({ method, input }) => host.experimental_call(method as "reports", input as never),
   });
-  let source = createReportSource(bb, { onChange: () => {} });
+  let source = createReportSource(bb, { onChange: () => {}, quietMs: 0 });
   try {
+    if (kind === "omp" && missingCost === 0) {
+      // Discovering an older, free session adds calls and tokens without changing spend or the newest mtime.
+      const free = files[1]!;
+      rmSync(free.path);
+      const first = (await source.reportsOf([thread.id])).get(thread.id)!;
+      expect(first.report).toMatchObject({ calls: 1, cost: { total: 1 }, coverage: "partial" });
+      expect(await bb.storage.kv.get(`log:${thread.id}`)).toEqual({ report: first.report, at: first.at });
+      writeFileSync(free.path, free.content);
+      const older = new Date(Date.parse(timestamp) - 1_000);
+      utimesSync(free.path, older, older);
+      source.invalidate(thread.id);
+    }
     const complete = (await source.reportsOf([thread.id])).get(thread.id)!;
     expect(complete.report).toMatchObject({ calls: 2, tokens: { input: 200, output: 100 } });
     expect(complete.report.coverage).not.toBe("partial");
@@ -1250,7 +1513,7 @@ it.each(["omp", "claude"] as const)("preserves a complete %s snapshot across rel
 
     source.dispose();
     rmSync(files[1]!.path);
-    source = createReportSource(bb, { onChange: () => {} });
+    source = createReportSource(bb, { onChange: () => {}, quietMs: 0 });
     for (const sequence of [10, 11]) {
       await harness.behavior.emitThreadEvent("experimental_thread.events", { thread, sequence });
       const got = (await source.reportsOf([thread.id])).get(thread.id);
@@ -1259,6 +1522,10 @@ it.each(["omp", "claude"] as const)("preserves a complete %s snapshot across rel
         report: { ...complete.report, coverage: "partial", coverageNote: expect.stringContaining("last saved") },
       });
       expect.soft(await bb.storage.kv.get(`log:${thread.id}`)).toEqual(snapshot);
+      if (sequence === 10) {
+        source.dispose();
+        source = createReportSource(bb, { onChange: () => {}, quietMs: 0 });
+      }
     }
 
     writeFileSync(files[1]!.path, files[1]!.content);
@@ -1272,4 +1539,134 @@ it.each(["omp", "claude"] as const)("preserves a complete %s snapshot across rel
     await host.experimental_dispose();
     await harness.lifecycle.dispose();
   }
+});
+
+describe("OpenCode v2 event fallback", () => {
+  it("falls back to BB usage events when the database is unavailable or returns nothing", async () => {
+    const s = setup({ [id(1)]: { host: A, provider: "opencode2" } }, { disconnected: [A] });
+    s.rows.push(requestEvent(id(1), "go", "opencode-go/glm-5.3-flash"), usageEvent(id(1), CODEX_1));
+    const offline = (await s.source.reportsOf([id(1)])).get(id(1));
+    expect(offline?.source).toBe("events");
+    expect(offline?.report.coverage).toBe("partial");
+    expect(offline?.report.coverageNote).toContain("Limited coverage: OpenCode's database is unavailable");
+    expect(offline?.report.calls).toBe(1);
+    expect(offline!.report.tokens.input + offline!.report.tokens.output + offline!.report.tokens.cacheRead).toBeGreaterThan(0);
+    await s.harness.lifecycle.dispose();
+
+    // Connected host whose OpenCode database returns null also falls back to BB events.
+    const s2 = setup({ [id(2)]: { host: A, provider: "opencode2" } });
+    s2.rows.push(requestEvent(id(2), "go", "opencode-go/glm-5.3-flash"), usageEvent(id(2), CODEX_1));
+    const emptyDb = (await s2.source.reportsOf([id(2)])).get(id(2));
+    expect(emptyDb?.source).toBe("events");
+    expect(emptyDb?.report.coverage).toBe("partial");
+    expect(emptyDb?.report.calls).toBe(1);
+    await s2.harness.lifecycle.dispose();
+  });
+});
+
+it("keeps a saved pi report with more spend over a partial one, also once the host is offline", async () => {
+  const opts: { coverageNote?: string; offline?: string[] } = {};
+  const s = setup({ [id(1)]: { host: A } }, opts);
+  s.costs[id(1)] = 9;
+  expect(await s.cost(id(1))).toEqual([9]);
+  opts.coverageNote = "Partial pi session history: Burn may not read some of this thread's session logs.";
+  s.costs[id(1)] = 3;
+  s.tick(60_000);
+  const got = (await s.source.reportsOf([id(1)])).get(id(1));
+  expect(got?.report).toMatchObject({ cost: { total: 9 }, coverage: "partial", coverageNote: expect.stringContaining("last saved session report") });
+  s.offline.add(A);
+  s.tick(60_000);
+  expect(await s.cost(id(1))).toEqual([9]);
+  s.offline.delete(A);
+  s.costs[id(1)] = 12;
+  s.tick(60_000);
+  expect((await s.source.reportsOf([id(1)])).get(id(1))?.report).toMatchObject({ cost: { total: 12 }, coverage: "partial" });
+  // A partial report, even one with more spend, never replaces the complete one saved with its days.
+  const saved = (await s.bb.storage.kv.get(`log:${id(1)}`)) as { report: { cost: { total: number }; coverage?: string } };
+  expect(saved.report.cost.total).toBe(9);
+  expect(saved.report.coverage).toBeUndefined();
+  delete opts.coverageNote;
+  s.costs[id(1)] = 13;
+  s.tick(60_000);
+  expect(await s.cost(id(1))).toEqual([13]);
+  expect(((await s.bb.storage.kv.get(`log:${id(1)}`)) as { report: { cost: { total: number } } }).report.cost.total).toBe(13);
+  await s.harness.lifecycle.dispose();
+});
+
+it("preserves a saved Claude report when a later read has missing session identities", async () => {
+  const opts: { coverageNote?: string } = {};
+  const s = setup({ [id(1)]: { host: A, provider: "claude-code" } }, opts);
+  s.costs[id(1)] = 4;
+  expect(await s.cost(id(1))).toEqual([4]);
+  opts.coverageNote = "Partial Claude transcript history: missing session";
+  s.costs[id(1)] = 2;
+  s.tick(60_000);
+  const got = (await s.source.reportsOf([id(1)])).get(id(1));
+  expect(got?.report.cost.total).toBe(4);
+  expect(got?.report.coverageNote).toContain("last saved");
+  await s.harness.lifecycle.dispose();
+});
+
+it("preserves a saved Antigravity report when a later read is missing a transcript", async () => {
+  const opts: { coverageNote?: string } = {};
+  const s = setup({ [id(1)]: { host: A, provider: "antigravity-plus" } }, opts);
+  s.costs[id(1)] = 4;
+  expect(await s.cost(id(1))).toEqual([4]);
+  opts.coverageNote = "Partial Antigravity history: some session transcripts are unavailable.";
+  s.costs[id(1)] = 2;
+  s.tick(60_000);
+  const got = (await s.source.reportsOf([id(1)])).get(id(1));
+  expect(got?.report.cost.total).toBe(4);
+  expect(got?.report.coverageNote).toContain("last saved transcript report");
+  await s.harness.lifecycle.dispose();
+});
+
+it("bounds concurrent threads.events.list calls when reading many event-backed threads", async () => {
+  const count = 40;
+  const spec: Record<string, { host: string; provider: string }> = {};
+  const ids: string[] = [];
+  for (let i = 1; i <= count; i++) {
+    const tid = id(i);
+    ids.push(tid);
+    spec[tid] = { host: A, provider: "codex" };
+  }
+  let inFlight = 0;
+  let peak = 0;
+  const s = setup(spec, {
+    eventsHook: async () => {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight--;
+    },
+  });
+
+  await s.source.reportsOf(ids);
+  expect(peak).toBeGreaterThan(0);
+  expect(peak).toBeLessThanOrEqual(8);
+  await s.harness.lifecycle.dispose();
+});
+
+it("routes Kimi Code session identities to the host reader and refreshes on BB events", async () => {
+  const s = setup({ [id(1)]: { host: A, provider: "acp-kimi-code", sessions: ["session_a"] } });
+  s.costs[id(1)] = 3;
+  expect(await s.cost(id(1))).toEqual([3]);
+  expect(s.calls[0]?.input).toMatchObject({ harness: "kimi", threads: [{ sessionIds: ["session_a", id(1)] }] });
+  s.costs[id(1)] = 4;
+  await s.harness.behavior.emitThreadEvent("thread.idle", { thread: makeThreadResponse({ id: id(1), providerId: "acp-kimi-code" }), lastAssistantText: null });
+  expect(await s.cost(id(1))).toEqual([4]);
+  await s.harness.lifecycle.dispose();
+});
+
+it("falls back to BB usage if Kimi session logs are unavailable", async () => {
+  const s = setup({ [id(1)]: { host: A, provider: "acp-kimi-code" } }, { offline: [A] });
+  s.rows.push(requestEvent(id(1), "go", "ollama-cloud/kimi-k3.1-pro"), usageEvent(id(1), CODEX_1));
+  const got = (await s.source.reportsOf([id(1)])).get(id(1));
+  expect(got?.source).toBe("events");
+  expect(got?.report.coverage).toBe("partial");
+  expect(got?.report.coverageNote).toContain("Kimi Code session logs are unavailable");
+  expect(got?.report.calls).toBe(1);
+  expect(got?.report.cost.total).toBeGreaterThan(0);
+  expect(got?.report.estimated).toBe(true);
+  await s.harness.lifecycle.dispose();
 });
