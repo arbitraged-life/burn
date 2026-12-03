@@ -1,0 +1,75 @@
+name: SDK upgrade rehearsal
+
+'on':
+  pull_request:
+    branches: [personal, main]
+    paths:
+      - package.json
+      - package-lock.json
+      - .github/workflows/sdk-rehearsal.yml
+      - scripts/sdk-rehearsal.mjs
+      - scripts/sdk-rehearsal.test.mjs
+      - scripts/sdk-rehearsal/**
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Exact public @get-bb/plugin-sdk release (X.Y.Z only)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdk-rehearsal-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rehearse:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out rehearsal tools from this PR or dispatch ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: tools
+          persist-credentials: false
+      - name: Check out the actual maintained code, not main's older implementation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.event_name == 'pull_request' && github.base_ref == 'personal' && github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event_name == 'pull_request' && github.base_ref == 'personal' && github.event.pull_request.head.sha || 'personal' }}
+          path: maintained
+          persist-credentials: false
+      - name: Check out the SDK-update PR base for its baseline pin
+        if: github.event_name == 'pull_request' && github.base_ref == 'personal'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.1'
+      - name: Check the rehearsal's version and comparison contracts
+        run: node --test tools/scripts/sdk-rehearsal.test.mjs
+      - name: Compare baseline and candidate SDKs on the same synthetic fixture
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_BRANCH: ${{ github.base_ref }}
+          CANDIDATE: ${{ inputs.candidate }}
+        run: |
+          set -euo pipefail
+          echo "Maintained source commit: $(git -C maintained rev-parse HEAD)"
+          baseline=maintained/package.json
+          if [[ "$EVENT" == pull_request && "$BASE_BRANCH" == personal ]]; then
+            baseline=baseline/package.json
+          fi
+          if [[ "$EVENT" == workflow_dispatch ]]; then
+            node tools/scripts/sdk-rehearsal.mjs maintained "$baseline" "$CANDIDATE"
+          else
+            node tools/scripts/sdk-rehearsal.mjs maintained "$baseline"
+          fi
