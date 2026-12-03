@@ -102,6 +102,10 @@ checks `kalindudc/burn`'s `main` daily at 07:17 UTC and proposes updates to `per
 Run it manually from the fork's Actions tab to check sooner. The workflow lives
 on the fork's default `main`; that branch hosts automation, not the maintained plugin.
 
+[Renovate](renovate.json) proposes dependency updates to `personal`.
+[Mergify](.mergify.yml) reports drafts, conflicts, and outstanding change requests
+on PRs into `personal` or `main`. Neither bot approves or merges those PRs.
+
 Only one same-fork sync PR stays open at a time. Its actual immutable head may
 be a manually reconciled merge, not raw upstream `main`; it is never force-pushed.
 Close a proposal to decline that revision, or reopen it to reconsider. A later
